@@ -7,60 +7,25 @@ const DEFAULT_TTL = 8;
 const MAX_POOL_SIZE = 512;
 const CONTEXT_WINDOW = 40;
 
-function requireString(value, name) {
-  if (typeof value !== 'string' || value.length === 0) {
-    throw new TypeError(`${name} must be a non-empty string`);
-  }
-}
-
 class CanaryPool {
   /**
-   * Tracks generated canary markers and records where they are observed.
-   *
-   * The pool stores marker metadata and sink observations. It does not
-   * perform automatic taint tracking or determine whether a sink is
-   * vulnerable.
-   *
    * @param {object} [options]
    * @param {string} [options.prefix='WEXP']
-   * @param {number} [options.ttl=8] State transitions before expiry
-   * @param {number} [options.maxSize=512] Maximum registered entries
+   * @param {number} [options.ttl=8]
+   * @param {number} [options.maxSize=512]
    */
   constructor(options = {}) {
-    if (!options || typeof options !== 'object' || Array.isArray(options)) {
-      throw new TypeError('Options must be an object');
-    }
-
-    const prefix = options.prefix ?? 'WEXP';
-    const ttl = options.ttl ?? DEFAULT_TTL;
-    const maxSize = options.maxSize ?? MAX_POOL_SIZE;
-
-    requireString(prefix, 'Prefix');
-
-    if (!Number.isSafeInteger(ttl) || ttl < 1) {
-      throw new RangeError('TTL must be a positive safe integer');
-    }
-
-    if (!Number.isSafeInteger(maxSize) || maxSize < 1) {
-      throw new RangeError('Maximum pool size must be a positive safe integer');
-    }
-
-    this.prefix = prefix;
-    this.ttl = ttl;
-    this.maxSize = maxSize;
+    this.prefix = options.prefix ?? 'WEXP';
+    this.ttl = options.ttl ?? DEFAULT_TTL;
+    this.maxSize = options.maxSize ?? MAX_POOL_SIZE;
 
     /** @type {Map<string, CanaryEntry>} */
     this._registry = new Map();
-
     this._seq = 0;
   }
 
   /**
-   * Generate a marker for an injectable field.
-   *
-   * The field tag is a short identifier, not a unique fingerprint.
-   * The sequence number distinguishes generated markers within this
-   * pool instance.
+   * Generate a canary for one injectable field.
    *
    * @param {string} field
    * @param {string} sourceUrl
@@ -68,15 +33,12 @@ class CanaryPool {
    * @returns {string}
    */
   generate(field, sourceUrl, stateHash) {
-    requireString(field, 'Field');
-    requireString(sourceUrl, 'Source URL');
-    requireString(stateHash, 'State hash');
-
-    if (this._seq > Number.MAX_SAFE_INTEGER) {
-      throw new RangeError('Canary sequence limit reached');
+    if (
+      this._registry.size >= this.maxSize &&
+      !this._evictOldest()
+    ) {
+      throw new Error('Canary pool is full and no entry can be evicted');
     }
-
-    this._makeRoom();
 
     const tag = this._fieldTag(field, sourceUrl);
     const seq = String(this._seq++).padStart(4, '0');
@@ -96,7 +58,7 @@ class CanaryPool {
   }
 
   /**
-   * Generate markers for multiple fields.
+   * Generate canaries for multiple fields.
    *
    * @param {string[]} fields
    * @param {string} sourceUrl
@@ -104,17 +66,6 @@ class CanaryPool {
    * @returns {{ field: string, canary: string }[]}
    */
   generateBatch(fields, sourceUrl, stateHash) {
-    if (!Array.isArray(fields)) {
-      throw new TypeError('Fields must be an array');
-    }
-
-    requireString(sourceUrl, 'Source URL');
-    requireString(stateHash, 'State hash');
-
-    for (const field of fields) {
-      requireString(field, 'Field');
-    }
-
     return fields.map(field => ({
       field,
       canary: this.generate(field, sourceUrl, stateHash),
@@ -122,10 +73,11 @@ class CanaryPool {
   }
 
   /**
-   * Advance the TTL of registered canaries by one state transition.
+   * Advance all canaries by one state transition.
+   * Entries without hits are discarded at TTL=0.
+   * Entries with hits are retained until the pool is cleared.
    *
-   * Entries that expire without recorded hits are removed.
-   * Entries with hits remain in the pool until clear() is called.
+   * Call once per state transition.
    */
   tick() {
     for (const [id, entry] of this._registry) {
@@ -140,25 +92,15 @@ class CanaryPool {
   }
 
   /**
-   * Attach a sink observation to a registered canary.
-   *
-   * The caller is responsible for confirming the marker was found
-   * and supplying the relevant sink details.
+   * Record a sink observation for a canary.
    *
    * @param {string} canaryId
    * @param {SinkRecord} sink
-   * @returns {boolean} Whether the canary exists in the registry
+   * @returns {boolean}
    */
   recordHit(canaryId, sink) {
     const entry = this._registry.get(canaryId);
-
-    if (!entry) {
-      return false;
-    }
-
-    if (!sink || typeof sink !== 'object' || Array.isArray(sink)) {
-      throw new TypeError('Sink details must be an object');
-    }
+    if (!entry) return false;
 
     entry.sinks.push({
       ...sink,
@@ -170,31 +112,20 @@ class CanaryPool {
   }
 
   /**
-   * Find exact, case-sensitive occurrences of registered canary IDs.
-   *
-   * Only the first occurrence of each ID is returned. This does not
-   * decode, normalize or search for transformed versions of a marker.
+   * Scan text for exact matches of registered canary IDs.
+   * Returns matching IDs and their surrounding context.
    *
    * @param {string} text
    * @returns {{ id: string, context: string }[]}
    */
   scan(text) {
-    if (typeof text !== 'string') {
-      throw new TypeError('Text to scan must be a string');
-    }
-
-    if (text.length === 0 || this._registry.size === 0) {
-      return [];
-    }
+    if (!text || this._registry.size === 0) return [];
 
     const hits = [];
 
     for (const id of this._registry.keys()) {
       const pos = text.indexOf(id);
-
-      if (pos === -1) {
-        continue;
-      }
+      if (pos === -1) continue;
 
       const start = Math.max(0, pos - CONTEXT_WINDOW);
       const end = Math.min(
@@ -213,21 +144,12 @@ class CanaryPool {
     return hits;
   }
 
-  /**
-   * Return IDs currently retained in the pool.
-   * This includes expired entries retained because they have hits.
-   *
-   * @returns {string[]}
-   */
+  /** @returns {string[]} */
   activeIds() {
     return [...this._registry.keys()];
   }
 
-  /**
-   * Return entries with at least one recorded sink observation.
-   *
-   * @returns {CanaryEntry[]}
-   */
+  /** @returns {CanaryEntry[]} */
   hits() {
     return [...this._registry.values()].filter(
       entry => entry.sinks.length > 0,
@@ -235,8 +157,6 @@ class CanaryPool {
   }
 
   /**
-   * Retrieve an entry by its canary ID.
-   *
    * @param {string} id
    * @returns {CanaryEntry|null}
    */
@@ -244,19 +164,16 @@ class CanaryPool {
     return this._registry.get(id) ?? null;
   }
 
-  /** @returns {number} Number of registered entries */
+  /** @returns {number} */
   get size() {
     return this._registry.size;
   }
 
   /**
-   * Export entries with recorded sink observations.
+   * Export records for entries that produced at least one hit.
    *
-   * Exporting does not remove entries from the pool.
-   *
-   * max_hops is retained for compatibility with the report schema;
-   * its value represents the number of recorded sink observations,
-   * not the number of navigation or application-state transitions.
+   * max_hops represents the number of recorded sink observations,
+   * not measured application traversal distance.
    *
    * @returns {TaintFlowRecord[]}
    */
@@ -270,50 +187,20 @@ class CanaryPool {
           url: entry.sourceUrl,
           state_hash: entry.stateHash,
         },
-        sinks: entry.sinks.map(sink => ({ ...sink })),
+        sinks: entry.sinks,
         max_hops: entry.sinks.length,
-
-        // Indicates that the record contains a canary observation.
-        // It is not a confirmed vulnerability verdict.
         interesting: true,
       }));
   }
 
-  /**
-   * Remove all registered entries.
-   *
-   * The sequence counter is retained to avoid reusing IDs within
-   * this pool instance after it has been cleared.
-   */
+  /** Remove all entries and reset the sequence counter. */
   clear() {
     this._registry.clear();
+    this._seq = 0;
   }
 
   /**
-   * Create room for another entry.
-   *
-   * The oldest entry without recorded hits is evicted first.
-   * If every entry has recorded hits, generation is rejected rather
-   * than silently discarding collected observations or exceeding
-   * the configured entry limit.
-   */
-  _makeRoom() {
-    if (this._registry.size < this.maxSize) {
-      return;
-    }
-
-    if (!this._evictOldest()) {
-      throw new Error(
-        'Canary pool is full and all registered entries have recorded hits',
-      );
-    }
-  }
-
-  /**
-   * Generate a short tag from the field and source URL.
-   *
-   * The tag is 16 bits long, so collisions between different
-   * field/URL pairs are possible.
+   * Generate a short tag from the field name and URL.
    *
    * @param {string} field
    * @param {string} url
@@ -322,35 +209,37 @@ class CanaryPool {
   _fieldTag(field, url) {
     return crypto
       .createHash('sha256')
-      .update(JSON.stringify([field, url]), 'utf8')
+      .update(`${field}:${url}`)
       .digest('hex')
       .slice(0, 4);
   }
 
   /**
-   * Evict the oldest entry that has no recorded hits.
-   *
-   * Map iteration follows insertion order, so the first eligible
-   * entry is the oldest one.
+   * Evict the entry nearest to expiry that has no recorded hits.
    *
    * @returns {boolean} Whether an entry was removed
    */
   _evictOldest() {
+    let minHops = Infinity;
+    let evictId = null;
+
     for (const [id, entry] of this._registry) {
-      if (entry.sinks.length === 0) {
-        this._registry.delete(id);
-        return true;
+      if (entry.sinks.length === 0 && entry.hopsRemaining < minHops) {
+        minHops = entry.hopsRemaining;
+        evictId = id;
       }
+    }
+
+    if (evictId !== null) {
+      this._registry.delete(evictId);
+      return true;
     }
 
     return false;
   }
 }
 
-module.exports = {
-  CanaryPool,
-  CONTEXT_WINDOW,
-};
+module.exports = { CanaryPool, CONTEXT_WINDOW };
 
 /**
  * @typedef {object} CanaryEntry
@@ -367,7 +256,7 @@ module.exports = {
  * @typedef {object} SinkRecord
  * @property {number} hop
  * @property {number} timestamp
- * @property {string} type
+ * @property {'html_reflection'|'url_reflection'|'header_reflection'|'api_propagation'|'storage_persistence'|'error_leak'|'dom_injection'} type
  * @property {string} location
  * @property {string} url
  * @property {string} context
